@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ff9447"/>
+      <stop offset="1" stop-color="#e8590c"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <!-- antenna -->
+  <rect x="60" y="24" width="8" height="18" rx="4" fill="#fff"/>
+  <circle cx="64" cy="22" r="9" fill="#fff"/>
+  <!-- ears -->
+  <rect x="12" y="60" width="12" height="26" rx="6" fill="#fff"/>
+  <rect x="104" y="60" width="12" height="26" rx="6" fill="#fff"/>
+  <!-- head -->
+  <rect x="24" y="40" width="80" height="66" rx="20" fill="#fff"/>
+  <!-- eyes -->
+  <circle cx="48" cy="68" r="10" fill="#431407"/>
+  <circle cx="80" cy="68" r="10" fill="#431407"/>
+  <!-- mouth -->
+  <rect x="48" y="86" width="32" height="7" rx="3.5" fill="#431407"/>
+</svg>

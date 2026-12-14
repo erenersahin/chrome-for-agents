@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 13px/1.4 system-ui, sans-serif; width: 270px; margin: 0; padding: 14px 16px; }
+      h1 { font-size: 14px; margin: 0 0 10px; }
+      .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+      .dot { width: 9px; height: 9px; border-radius: 50%; background: #999; flex: none; }
+      .dot.on { background: #1a7f37; }
+      .dot.wait { background: #d4a017; }
+      .dot.off { background: #b3261e; }
+      input[type='number'] { width: 80px; font: inherit; padding: 2px 4px; }
+      .hint { opacity: 0.7; font-size: 12px; margin: 10px 0 0; }
+    </style>
+  </head>
+  <body>
+    <h1>Chrome for Agents</h1>
+    <div class="row"><span id="dot" class="dot"></span><span id="status">Checking…</span></div>
+    <label class="row"><input type="checkbox" id="enabled" /> Let agents control this profile</label>
+    <label class="row">Bridge port <input type="number" id="port" min="1024" max="65535" /></label>
+    <p class="hint">Agents connect through the local bridge on this computer only. Turn the switch off to cut access immediately.</p>
+    <script src="popup.js"></script>
+  </body>
+</html>

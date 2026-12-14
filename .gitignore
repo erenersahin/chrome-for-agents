@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Local agent config (holds machine-specific paths)
+.mcp.json
+.claude/
+
+# Packaged extensions and signing keys (never commit a .pem)
+*.pem
+*.crx
+*.zip
+
+# Environment and secrets
+.env
+.env.*
+
+# Logs and test leftovers
+*.log
+npm-debug.log*
+test/profile/
+test/*.jpg
+test/*.png
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
