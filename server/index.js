@@ -18,7 +18,7 @@ import readline from 'node:readline';
 import { WebSocketServer } from 'ws';
 import { TOOLS, INSTRUCTIONS } from './tools.js';
 
-const VERSION = '0.1.0';
+const VERSION = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const HOST = '127.0.0.1';
 const PORT = Number(process.env.CFA_PORT || 9223);
 const EXTENSION_IDS = (process.env.CFA_EXTENSION_ID || 'ejccheojbaniihgnncmmmhfeeahgjemc').split(',').map((s) => s.trim());
@@ -26,6 +26,9 @@ const DIR = path.join(os.homedir(), '.chrome-for-agents');
 const TOKEN_FILE = path.join(DIR, 'token');
 const CONNECT_WAIT_MS = 8000;
 const CALL_TIMEOUT_MS = 60000;
+// Typing is paced like a person (about ten keys a second), so long text gets more time.
+const callTimeout = (name, args) =>
+  CALL_TIMEOUT_MS + (name === 'type' && !args?.paste ? String(args?.text ?? '').length * 250 : 0);
 const NOT_CONNECTED =
   'The Chrome extension is not connected. Check that Chrome is open, the "Chrome for Agents" extension is loaded, and its popup switch is on.';
 
@@ -112,11 +115,12 @@ async function hubCall(name, args) {
   const ws = await waitForBrowser(CONNECT_WAIT_MS);
   if (!ws) throw new Error(NOT_CONNECTED);
   const id = ++seq;
+  const timeoutMs = callTimeout(name, args);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       pending.delete(id);
-      reject(new Error(`${name} timed out after ${CALL_TIMEOUT_MS / 1000}s.`));
-    }, CALL_TIMEOUT_MS);
+      reject(new Error(`${name} timed out after ${timeoutMs / 1000}s.`));
+    }, timeoutMs);
     pending.set(id, { resolve, reject, timer, ws });
     ws.send(JSON.stringify({ id, tool: name, args }));
   });
@@ -189,13 +193,13 @@ function startHub() {
 
 // ---------------------------------------------------------------- relay to another hub
 
-async function hubFetch(pathname, init = {}) {
+async function hubFetch(pathname, init = {}, timeoutMs = CALL_TIMEOUT_MS) {
   let res;
   try {
     res = await fetch(`http://${HOST}:${PORT}${pathname}`, {
       ...init,
       headers: { authorization: `Bearer ${TOKEN}`, 'content-type': 'application/json' },
-      signal: AbortSignal.timeout(CALL_TIMEOUT_MS + CONNECT_WAIT_MS + 5000),
+      signal: AbortSignal.timeout(timeoutMs + CONNECT_WAIT_MS + 5000),
     });
   } catch (e) {
     if (e?.cause?.code === 'ECONNREFUSED') {
@@ -218,14 +222,14 @@ async function hubFetch(pathname, init = {}) {
 async function callTool(name, args) {
   if (isHub) return hubCall(name, args);
   try {
-    return (await hubFetch('/call', { method: 'POST', body: JSON.stringify({ tool: name, args }) })).result;
+    return (await hubFetch('/call', { method: 'POST', body: JSON.stringify({ tool: name, args }) }, callTimeout(name, args))).result;
   } catch (e) {
     if (e.code !== 'NO_HUB') throw e;
   }
   // The process that owned the port has exited: take over, and let the extension reconnect to us.
   isHub = await startHub();
   if (isHub) return hubCall(name, args);
-  return (await hubFetch('/call', { method: 'POST', body: JSON.stringify({ tool: name, args }) })).result;
+  return (await hubFetch('/call', { method: 'POST', body: JSON.stringify({ tool: name, args }) }, callTimeout(name, args))).result;
 }
 
 // ---------------------------------------------------------------- MCP (stdio, JSON-RPC)

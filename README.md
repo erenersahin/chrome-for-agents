@@ -17,6 +17,8 @@ Chrome for Agents does the opposite. A small extension lets any agent on your co
 
 - **Already signed in.** If you can open a site, so can your agent. No login walls, no cookie exports.
 - **Seen as a normal browser.** Sites get the same cookies, IP address and browser they get when you visit by hand.
+- **Moves like a person.** The mouse travels to its target and buttons are held for a moment. Text is typed key by key, and the wheel scrolls in small steps.
+- **Stays out of your way.** Agents work in background tabs. Clicks, typing and screenshots all work there, so the tab you are using never changes.
 - **Works with any agent.** Claude Code, Codex, Cursor, or anything else that speaks MCP. There is also a plain CLI and an HTTP endpoint.
 - **Local and free.** The bridge runs on your machine. No account, no cloud browser, no API key.
 - **Two-minute setup.** Load one folder into Chrome and run one command.
@@ -82,7 +84,7 @@ Ask your agent for things like:
 - "Go to the pricing page of example.com and take a screenshot."
 - "Fill in the contact form on this page with my details, but don't submit it."
 
-Agents open their own tabs in the background, in an orange **Agents** tab group, so you can see what they are doing.
+Agents open their own tabs in the background, in an orange **Agents** tab group, so you can see what they are doing. They keep working there while you use other tabs. Their tabs stay muted until you switch to one.
 
 Chrome shows a "started debugging this browser" bar on tabs an agent controls. That is expected: it is how clicks, typing and screenshots are sent.
 
@@ -95,9 +97,9 @@ Chrome shows a "started debugging this browser" bar on tabs an agent controls. T
 | `read_page` | An outline of the page with a short ref (like `e12`) for every link, button and field. |
 | `get_page_text` | The visible text of the page. |
 | `screenshot` | A picture of the tab. Positions in the picture work as click coordinates. |
-| `click`, `hover`, `scroll` | Real mouse input, by ref or by position. |
-| `type`, `press_key` | Real keyboard input, including shortcuts such as `cmd+a`. |
-| `fill` | Set a text field, dropdown, checkbox or radio button directly. |
+| `click`, `hover`, `scroll` | Real mouse input, by ref or by position, moved and timed like a person's. |
+| `type`, `press_key` | Real keyboard input, key by key, including shortcuts such as `cmd+a`. `paste: true` inserts long text at once. |
+| `fill` | Set a text field, dropdown, checkbox or radio button directly (by script, so faster but less human). |
 | `evaluate` | Run JavaScript in the page and get the result. |
 | `console_messages` | Console output and uncaught errors from the page. |
 | `wait` | Pause while a page updates. |
@@ -133,6 +135,8 @@ Extension in your Chrome profile  ──►  your tabs
 - The **bridge** is a small Node program your agent starts. It offers the tools over MCP.
 - The **extension** keeps a connection open to the bridge and carries out each tool call.
 - It reads pages with `chrome.scripting`, and sends input and takes screenshots with `chrome.debugger`, the same protocol Chrome DevTools uses.
+- Chrome normally ignores input to background tabs. The extension turns on focus emulation for the tabs it controls, so they act as if they were in front. Your tab never changes.
+- After each click or key press, the extension checks that the page received it. If Chrome dropped it, the agent gets an error instead of a false success.
 
 ## Use it without MCP
 
@@ -173,7 +177,12 @@ An agent using this acts with your logins, so treat it like handing someone your
 
 ## Limits
 
-- **Not a stealth tool.** A site that looks closely can still tell that a debugger is attached or that input is not human.
+- **Not a stealth tool.** A site that looks closely can still find signs of an agent:
+  - the "started debugging" bar makes the page a little shorter;
+  - in a background tab, the window's position and size look odd (`outerHeight` equals `innerHeight`);
+  - input is human-like, but it does not come from a person.
+- **Speed.** Typing runs at about ten characters a second, and each click takes about half a second. For long text, use `type` with `paste: true`.
+- **Minimized windows.** Chrome does not deliver input to tabs in a minimized window. Agents get a clear error; restore the window and they carry on.
 - **CAPTCHAs.** The agent stops at a CAPTCHA. Solve it in the tab and the agent can carry on.
 - **Site terms.** Many sites restrict automation. The agent acts as your account, so any rate limit or ban lands on you.
 - **Protected pages.** `chrome://` pages and the Chrome Web Store cannot be read or controlled.
@@ -210,7 +219,7 @@ npx playwright install chromium   # once, for a throwaway test browser
 npm test
 ```
 
-The test drives every tool against a local page in a temporary browser profile. It needs Node.js 22 or newer, and it refuses to start while a bridge is running so that it can never touch your real browser.
+The test drives every tool against a local page in a temporary browser profile. The agent works in a background tab while a "user" tab stays in front. It checks that input arrives and looks human. The test uses its own copy of the extension on its own port (`CFA_TEST_PORT`, default 9323), so it never touches your real browser, even while your agents are running. It needs Node.js 22 or newer.
 
 Issues and pull requests are welcome.
 

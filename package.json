@@ -1,6 +1,6 @@
 {
   "name": "chrome-for-agents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Unblocked Chrome for your AI agents: let any MCP agent drive your real, logged-in Chrome profile.",
   "license": "MIT",
   "repository": {

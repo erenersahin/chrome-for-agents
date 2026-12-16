@@ -6,10 +6,20 @@ const MAX_CONSOLE = 300;
 
 const attached = new Set(); // tabIds with our debugger session
 const consoleLogs = new Map(); // tabId -> [{ level, text }]
+const cursors = new Map(); // tabId -> where our mouse pointer was last, in CSS pixels
 let currentTabId = null; // tab the agents used last
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const truncate = (s, n) => (s.length > n ? `${s.slice(0, n)}\n… [truncated, ${s.length - n} more characters]` : s);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const rand = (lo, hi) => lo + Math.random() * (hi - lo);
+function gauss() {
+  let u = 0;
+  while (!u) u = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * Math.random());
+}
+// A random duration or distance: usually near `mean`, never outside lo..hi.
+const between = (mean, sd, lo, hi) => clamp(mean + gauss() * sd, lo, hi);
 
 function withTimeout(promise, ms, message) {
   let timer;
@@ -23,22 +33,56 @@ function withTimeout(promise, ms, message) {
 
 // ---------------------------------------------------------------- debugger (CDP)
 
+// A tab in the background is "hidden": Chrome stops drawing it and drops input sent to it.
+// Focus emulation makes the tab behave as visible and focused, so agents work in background
+// tabs and the tab the user is looking at never changes.
 async function attach(tabId) {
-  if (attached.has(tabId)) return;
-  try {
-    await chrome.debugger.attach({ tabId }, '1.3');
-  } catch (e) {
-    const m = String(e?.message || e);
-    // "already attached" is fine when it is our own session from before a worker restart.
-    if (!/already attached/i.test(m)) throw new Error(`Cannot control tab ${tabId}: ${m}`);
+  if (!attached.has(tabId)) {
+    try {
+      await chrome.debugger.attach({ tabId }, '1.3');
+    } catch (e) {
+      const m = String(e?.message || e);
+      // "already attached" is fine when it is our own session from before a worker restart.
+      if (!/already attached/i.test(m)) throw new Error(`Cannot control tab ${tabId}: ${m}`);
+    }
+    try {
+      await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable');
+    } catch (e) {
+      throw new Error(`Cannot control tab ${tabId}: ${e?.message || e}`);
+    }
+    attached.add(tabId);
+    await muteIfBackground(tabId);
   }
-  try {
-    await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable');
-  } catch (e) {
-    throw new Error(`Cannot control tab ${tabId}: ${e?.message || e}`);
-  }
-  attached.add(tabId);
+  // Cheap and harmless to repeat; sent on every call so it holds across navigations.
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }, 5000).catch(() => {});
 }
+
+// A background tab that behaves as visible may start playing sound. Agent tabs stay muted
+// until the user switches to them. Tabs the user muted are left alone.
+const mutedByUs = new Set();
+const mutedReady = chrome.storage.session
+  .get({ mutedByUs: [] })
+  .then((s) => s.mutedByUs.forEach((id) => mutedByUs.add(id)))
+  .catch(() => {});
+const saveMuted = () => chrome.storage.session.set({ mutedByUs: [...mutedByUs] }).catch(() => {});
+
+async function muteIfBackground(tabId) {
+  await mutedReady;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab || tab.active || tab.mutedInfo?.muted) return;
+  await chrome.tabs.update(tabId, { muted: true }).catch(() => {});
+  mutedByUs.add(tabId);
+  saveMuted();
+}
+
+async function unmute(tabId) {
+  await mutedReady;
+  if (!mutedByUs.delete(tabId)) return;
+  saveMuted();
+  await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+}
+
+chrome.tabs.onActivated.addListener(({ tabId }) => unmute(tabId));
 
 function cdp(tabId, method, params = {}, timeoutMs = 15000) {
   return withTimeout(
@@ -53,6 +97,8 @@ export async function detachAll() {
     await chrome.debugger.detach({ tabId }).catch(() => {});
   }
   attached.clear();
+  await mutedReady;
+  for (const tabId of [...mutedByUs]) await unmute(tabId);
 }
 
 function pushConsole(tabId, level, text) {
@@ -82,6 +128,8 @@ chrome.debugger.onDetach.addListener((source) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   attached.delete(tabId);
   consoleLogs.delete(tabId);
+  cursors.delete(tabId);
+  if (mutedByUs.delete(tabId)) saveMuted();
   if (currentTabId === tabId) currentTabId = null;
 });
 
@@ -91,6 +139,7 @@ const tabInfo = (t) => ({
   id: t.id,
   windowId: t.windowId,
   active: t.active,
+  muted: !!t.mutedInfo?.muted,
   title: t.title,
   url: t.url || t.pendingUrl || '',
   status: t.status,
@@ -328,14 +377,58 @@ function pageSnapshot(mode, maxChars) {
   return header.concat(lines).join('\n');
 }
 
-// Scrolls the element into view and returns the point to click.
-function pageLocate(ref) {
+// Where the element is on screen, and whether it can be clicked where it is. With jump,
+// scrolls it straight to the middle first.
+function pageLocate(ref, jump) {
   const el = window.__cfa?.map.get(ref)?.deref();
   if (!el || !el.isConnected) return { error: `Element ${ref} is gone (the page changed). Call read_page again for fresh refs.` };
-  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+  if (jump) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const rects = el.getClientRects();
   const r = rects.length ? rects[0] : el.getBoundingClientRect();
-  return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  const x = r.left + r.width / 2;
+  const y = r.top + r.height / 2;
+  const vw = innerWidth;
+  const vh = innerHeight;
+  const onScreen = x >= 2 && y >= 2 && x <= vw - 2 && y <= vh - 2;
+  // Covered by something else, such as a sticky header? Then it needs scrolling too.
+  const root = el.getRootNode();
+  const hit = onScreen ? (root.elementFromPoint ? root : document).elementFromPoint(x, y) : null;
+  const clear = !!hit && (hit === el || el.contains(hit));
+  return { x, y, w: r.width, h: r.height, vw, vh, inView: onScreen && clear };
+}
+
+// After clicking into a field, put the caret at the end so typed text is added, not inserted mid-way.
+function pageCaretToEnd(ref) {
+  const el = window.__cfa?.map.get(ref)?.deref();
+  if (!el) return;
+  if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && el.getRootNode().activeElement === el) {
+    try {
+      el.setSelectionRange(el.value.length, el.value.length);
+    } catch {
+      // email, number and some other inputs have no caret API
+    }
+  } else if (el.isContentEditable && el.contains(getSelection().anchorNode)) {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    range.collapse(false);
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  }
+}
+
+// Counts the real (trusted) input this frame has received. Lives in the extension's isolated
+// world, so the page cannot see it.
+function pageInputCounter() {
+  const c = (window.__cfaInput ||= (() => {
+    const s = { down: 0, keys: 0, doc: Math.random() };
+    const on = (types, key) =>
+      types.forEach((t) => addEventListener(t, (e) => e.isTrusted && s[key]++, { capture: true, passive: true }));
+    on(['pointerdown', 'mousedown'], 'down');
+    on(['keydown', 'beforeinput'], 'keys');
+    return s;
+  })());
+  const a = document.activeElement;
+  return { down: c.down, keys: c.keys, doc: c.doc, inFrame: !!a && (a.tagName === 'IFRAME' || a.tagName === 'FRAME') };
 }
 
 function pageFill(ref, value) {
@@ -402,23 +495,265 @@ const pageValue = async (tabId, expression) => (await pageEval(tabId, expression
 
 // ---------------------------------------------------------------- input
 
-async function pointFor(tab, { ref, x, y }) {
-  if (ref) {
-    const p = await inject(tab, pageLocate, [String(ref)]);
-    if (!p) throw new Error(`Could not locate ${ref}.`);
-    if (p.error) throw new Error(p.error);
-    return p;
+// Input is paced and shaped like a person's: the mouse travels along a curve and slows down as it
+// arrives, buttons and keys are held for a moment, text is typed key by key, and the wheel turns
+// in small steps. Every action is checked against what the page actually received.
+
+const mouse = (tabId, params) => cdp(tabId, 'Input.dispatchMouseEvent', params, 5000);
+const keyEvent = (tabId, params) => cdp(tabId, 'Input.dispatchKeyEvent', params, 5000);
+const viewportOf = (tabId) => pageValue(tabId, '({ vw: innerWidth, vh: innerHeight })');
+
+function bezier(a, b, c, d, t) {
+  const u = 1 - t;
+  const f = (k) => u * u * u * a[k] + 3 * u * u * t * b[k] + 3 * u * t * t * c[k] + t * t * t * d[k];
+  return { x: f('x'), y: f('y') };
+}
+
+// The first move in a tab starts a short way off, as if the hand was already on the mouse.
+async function startPoint(tabId, to, view) {
+  const known = cursors.get(tabId);
+  if (known) return known;
+  const v = view ?? (await viewportOf(tabId));
+  const angle = Math.random() * 2 * Math.PI;
+  const d = rand(120, 420);
+  return {
+    x: clamp(to.x + Math.cos(angle) * d, 1, Math.max(1, v.vw - 1)),
+    y: clamp(to.y + Math.sin(angle) * d, 1, Math.max(1, v.vh - 1)),
+  };
+}
+
+async function moveMouse(tabId, to, { size = 20, view } = {}) {
+  const from = await startPoint(tabId, to, view);
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist >= 1) {
+    // Fitts's law: far and small targets take longer to reach.
+    const duration = clamp((80 + 120 * Math.log2(dist / Math.max(size, 8) + 1)) * between(1, 0.15, 0.75, 1.3), 100, 1200);
+    const steps = Math.max(4, Math.round(duration / rand(14, 18)));
+    // A hand moves in a slight arc, not a ruler-straight line.
+    const bow = between(0, 0.1, -0.22, 0.22) * dist;
+    const k = rand(0.4, 1.1);
+    const nx = -dy / dist;
+    const ny = dx / dist;
+    const c1 = { x: from.x + dx * 0.3 + nx * bow, y: from.y + dy * 0.3 + ny * bow };
+    const c2 = { x: from.x + dx * 0.7 + nx * bow * k, y: from.y + dy * 0.7 + ny * bow * k };
+    const t0 = performance.now();
+    let last = from;
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      const s = t * t * t * (10 - 15 * t + 6 * t * t); // minimum-jerk: slow start, quick middle, slow finish
+      const p = i === steps ? to : bezier(from, c1, c2, to, s);
+      const q = i === steps ? p : { x: p.x + gauss() * 0.35, y: p.y + gauss() * 0.35 }; // tremor
+      if (i === steps || Math.hypot(q.x - last.x, q.y - last.y) >= 0.5) {
+        await mouse(tabId, { type: 'mouseMoved', x: q.x, y: q.y, button: 'none', buttons: 0 });
+        last = q;
+      }
+      const wait = t0 + t * duration - performance.now();
+      if (wait > 0) await sleep(wait);
+    }
   }
-  if (typeof x === 'number' && typeof y === 'number') return { x, y };
+  cursors.set(tabId, { x: to.x, y: to.y });
+}
+
+const BUTTONS = { left: 1, right: 2, middle: 4 };
+
+async function humanClick(tabId, to, { button = 'left', count = 1, size, view } = {}) {
+  if (!BUTTONS[button]) throw new Error('button must be "left", "right" or "middle".');
+  await moveMouse(tabId, to, { size, view });
+  await sleep(between(80, 30, 30, 200)); // settle on the target, then press
+  for (let i = 1; i <= count; i++) {
+    const at = { x: to.x, y: to.y, button, clickCount: i };
+    await mouse(tabId, { type: 'mousePressed', ...at, buttons: BUTTONS[button] });
+    await sleep(between(i === 1 ? 85 : 65, 18, 40, 150));
+    await mouse(tabId, { type: 'mouseReleased', ...at, buttons: 0 });
+    if (i < count) await sleep(between(100, 25, 55, 170));
+  }
+}
+
+// Somewhere near the middle of the element, rather than its exact centre pixel every time.
+function aimAt(r) {
+  const off = (size) => {
+    const limit = Math.min(size * 0.3, 10);
+    return clamp(gauss() * Math.min(size * 0.15, 5), -limit, limit);
+  };
+  return { x: r.x + off(r.w), y: r.y + off(r.h) };
+}
+
+// The pointer's spot if it is over the page; otherwise the mouse first moves to a spot near the middle.
+async function pointerOnPage(tabId, view) {
+  const v = view ?? (await viewportOf(tabId));
+  const c = cursors.get(tabId);
+  if (c && c.x >= 0 && c.y >= 0 && c.x <= v.vw && c.y <= v.vh) return c;
+  const spot = { x: v.vw * rand(0.35, 0.65), y: v.vh * rand(0.35, 0.65) };
+  await moveMouse(tabId, spot, { size: 100, view: v });
+  return spot;
+}
+
+// Turns the wheel the way a hand does: bursts of small steps that fade out, not one big jump.
+async function wheelScroll(tabId, at, dx, dy) {
+  let leftX = Math.round(dx);
+  let leftY = Math.round(dy);
+  try {
+    while (Math.abs(leftX) >= 1 || Math.abs(leftY) >= 1) {
+      const total = Math.hypot(leftX, leftY);
+      const flick = Math.min(total, between(450, 120, 250, 700));
+      const fx = (leftX * flick) / total;
+      const fy = (leftY * flick) / total;
+      const steps = clamp(Math.round(flick / rand(18, 30)), 3, 30);
+      const weights = Array.from({ length: steps }, (_, i) => (1 - i / steps) ** 1.7 + 0.05);
+      const sum = weights.reduce((a, b) => a + b, 0);
+      let share = 0;
+      let sentX = 0;
+      let sentY = 0;
+      for (const w of weights) {
+        share += w / sum;
+        const stepX = Math.round(fx * share) - sentX;
+        const stepY = Math.round(fy * share) - sentY;
+        if (stepX || stepY) {
+          await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: at.x, y: at.y, deltaX: stepX, deltaY: stepY }, 3000);
+          sentX += stepX;
+          sentY += stepY;
+          leftX -= stepX;
+          leftY -= stepY;
+        }
+        await sleep(rand(12, 20));
+      }
+      if (Math.abs(leftX) >= 1 || Math.abs(leftY) >= 1) await sleep(between(180, 60, 90, 350));
+    }
+  } catch {
+    // Wheel input stalls if Chrome is not drawing the tab; finish with a plain scroll.
+    if (leftX || leftY) await pageEval(tabId, `window.scrollBy(${leftX}, ${leftY})`);
+  }
+}
+
+const MAX_WHEEL_TRAVEL = 3000;
+
+// Finds an element and brings it on screen the way a person would, with the wheel. Content the wheel
+// cannot reach (inner scroll areas, very long distances) is jumped to directly instead.
+async function locate(tab, ref) {
+  const find = async (jump) => {
+    const r = await inject(tab, pageLocate, [String(ref), jump]);
+    if (!r) throw new Error(`Could not locate ${ref}.`);
+    if (r.error) throw new Error(r.error);
+    return r;
+  };
+  let r = await find(false);
+  if (r.inView) return r;
+  const dy = r.y - r.vh / 2;
+  const dx = r.x < 0 || r.x > r.vw ? r.x - r.vw / 2 : 0;
+  if (Math.abs(dx) <= MAX_WHEEL_TRAVEL && Math.abs(dy) <= MAX_WHEEL_TRAVEL) {
+    await attach(tab.id);
+    await wheelScroll(tab.id, await pointerOnPage(tab.id, r), dx, dy);
+    await sleep(150);
+    r = await find(false);
+    if (r.inView) return r;
+  }
+  return find(true);
+}
+
+async function target(tab, { ref, x, y }) {
+  if (ref) {
+    const r = await locate(tab, ref);
+    return { point: aimAt(r), size: Math.max(1, Math.min(r.w, r.h)), view: r };
+  }
+  if (typeof x === 'number' && typeof y === 'number') return { point: { x, y }, size: 20 };
   throw new Error('Provide either ref (from read_page) or x and y (from a screenshot).');
 }
 
-async function mouseClick(tabId, p, { button = 'left', count = 1 } = {}) {
-  await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
-  for (let i = 1; i <= count; i++) {
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: p.x, y: p.y, button, clickCount: i });
-    await cdp(tabId, 'Input.dispatchMouseEvent', { type: 'mouseReleased', x: p.x, y: p.y, button, clickCount: i });
+async function inputCounts(tabId) {
+  try {
+    const frames = await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: pageInputCounter,
+      injectImmediately: true, // do not wait for slow frames (ads) to finish loading
+    });
+    const sum = { down: 0, keys: 0, doc: null, inFrame: false };
+    for (const f of frames) {
+      if (!f?.result) continue;
+      sum.down += f.result.down;
+      sum.keys += f.result.keys;
+      if (f.frameId === 0) Object.assign(sum, { doc: f.result.doc, inFrame: f.result.inFrame });
+    }
+    return sum;
+  } catch {
+    return null; // a page extensions may not script (chrome://, the Web Store): no check possible
   }
+}
+
+// Runs an input action, then confirms the page received it. Chrome can drop input without an error
+// (for example when the tab's window is minimized); that must not be reported as done.
+async function checkInput(tabId, what, kinds, action) {
+  const before = await inputCounts(tabId);
+  await action();
+  if (!before) return;
+  for (let i = 0; i < 3; i++) {
+    await sleep(40);
+    const after = await inputCounts(tabId);
+    // No answer, or a new document: the action navigated, so it landed.
+    if (!after || after.doc !== before.doc || after.inFrame) return;
+    if (kinds.every((k) => after[k] > before[k])) return;
+  }
+  throw new Error(
+    `${what} was sent, but the page did not receive it. The element may be disabled, or Chrome is not delivering input to this tab (for example, its window is minimized). Restore the window or call tab_activate, then try again.`,
+  );
+}
+
+let modKeyName;
+const modKey = async () => (modKeyName ??= (await chrome.runtime.getPlatformInfo()).os === 'mac' ? 'cmd' : 'ctrl');
+
+// US keyboard layout: character -> [code, virtual key code, needs shift].
+const US_KEYS = (() => {
+  const m = { ' ': ['Space', 32, false] };
+  for (let i = 0; i < 26; i++) {
+    const lower = String.fromCharCode(97 + i);
+    const upper = lower.toUpperCase();
+    m[lower] = [`Key${upper}`, 65 + i, false];
+    m[upper] = [`Key${upper}`, 65 + i, true];
+  }
+  [...'0123456789'].forEach((d, i) => (m[d] = [`Digit${i}`, 48 + i, false]));
+  [...')!@#$%^&*('].forEach((s, i) => (m[s] = [`Digit${i}`, 48 + i, true]));
+  const pairs = [
+    ['-', '_', 'Minus', 189], ['=', '+', 'Equal', 187], ['[', '{', 'BracketLeft', 219], [']', '}', 'BracketRight', 221],
+    ['\\', '|', 'Backslash', 220], [';', ':', 'Semicolon', 186], ["'", '"', 'Quote', 222], [',', '<', 'Comma', 188],
+    ['.', '>', 'Period', 190], ['/', '?', 'Slash', 191], ['`', '~', 'Backquote', 192],
+  ];
+  for (const [plain, shifted, code, vk] of pairs) {
+    m[plain] = [code, vk, false];
+    m[shifted] = [code, vk, true];
+  }
+  return m;
+})();
+const SHIFT = { key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16 };
+
+// Types key by key with a person's rhythm, about ten characters a second. Characters with no key
+// on a US keyboard (accents, emoji, other scripts) and line breaks arrive as text input instead.
+async function typeText(tabId, text) {
+  let shift = false;
+  const setShift = async (on) => {
+    if (on === shift) return;
+    shift = on;
+    await keyEvent(tabId, { ...SHIFT, type: on ? 'rawKeyDown' : 'keyUp', modifiers: on ? 8 : 0 });
+    await sleep(between(40, 12, 15, 80));
+  };
+  for (const ch of text.replace(/\r\n?/g, '\n')) {
+    const k = US_KEYS[ch];
+    if (k) {
+      const [code, vk, shifted] = k;
+      await setShift(shifted);
+      const base = { key: ch, code, windowsVirtualKeyCode: vk, modifiers: shifted ? 8 : 0 };
+      await keyEvent(tabId, { ...base, type: 'keyDown', text: ch });
+      await sleep(between(55, 15, 28, 110));
+      await keyEvent(tabId, { ...base, type: 'keyUp' });
+    } else {
+      await setShift(false);
+      await cdp(tabId, 'Input.insertText', { text: ch }, 5000);
+    }
+    let gap = between(45, 22, 12, 140);
+    if (/[\s.,;:!?]/.test(ch) && Math.random() < 0.25) gap += rand(80, 260); // a beat between words
+    await sleep(gap);
+  }
+  await setShift(false);
 }
 
 // [key, code, virtual key code, text]
@@ -445,6 +780,12 @@ const KEYS = {
   pagedown: ['PageDown', 'PageDown', 34],
 };
 const MODIFIERS = { alt: 1, option: 1, ctrl: 2, control: 2, meta: 4, cmd: 4, command: 4, shift: 8 };
+const MODIFIER_KEYS = {
+  1: { key: 'Alt', code: 'AltLeft', windowsVirtualKeyCode: 18 },
+  2: { key: 'Control', code: 'ControlLeft', windowsVirtualKeyCode: 17 },
+  4: { key: 'Meta', code: 'MetaLeft', windowsVirtualKeyCode: 91 },
+  8: SHIFT,
+};
 // macOS resolves editing shortcuts outside the page, so they have to be sent as commands.
 const MAC_COMMANDS = { a: 'selectAll', c: 'copy', v: 'paste', x: 'cut', z: 'undo' };
 
@@ -453,9 +794,11 @@ async function pressKey(tabId, combo) {
   const name = parts.pop();
   if (!name) throw new Error('key is empty. Examples: "Enter", "Tab", "ArrowDown", "cmd+a".');
   let modifiers = 0;
+  const order = []; // modifiers in the order they are pressed
   for (const m of parts) {
     const bit = MODIFIERS[m.toLowerCase()];
     if (!bit) throw new Error(`Unknown modifier "${m}". Use alt, ctrl, cmd/meta or shift.`);
+    if (!(modifiers & bit)) order.push(bit);
     modifiers |= bit;
   }
   let key, code, vk, text;
@@ -480,8 +823,21 @@ async function pressKey(tabId, combo) {
   const down = { ...base, type: typed ? 'keyDown' : 'rawKeyDown' };
   if (typed) down.text = text;
   if (modifiers & 4 && MAC_COMMANDS[key.toLowerCase()]) down.commands = [MAC_COMMANDS[key.toLowerCase()]];
-  await cdp(tabId, 'Input.dispatchKeyEvent', down);
-  await cdp(tabId, 'Input.dispatchKeyEvent', { ...base, type: 'keyUp' });
+  // Like fingers: modifiers go down one by one, the key is held briefly, then everything is released.
+  let held = 0;
+  for (const bit of order) {
+    held |= bit;
+    await keyEvent(tabId, { ...MODIFIER_KEYS[bit], type: 'rawKeyDown', modifiers: held });
+    await sleep(between(55, 18, 20, 110));
+  }
+  await keyEvent(tabId, down);
+  await sleep(between(75, 20, 35, 140));
+  await keyEvent(tabId, { ...base, type: 'keyUp' });
+  for (const bit of order.reverse()) {
+    await sleep(between(35, 12, 10, 80));
+    held &= ~bit;
+    await keyEvent(tabId, { ...MODIFIER_KEYS[bit], type: 'keyUp', modifiers: held });
+  }
 }
 
 // ---------------------------------------------------------------- screenshots
@@ -522,10 +878,13 @@ export const TOOLS = {
   },
 
   async tab_create({ url, active = false }) {
-    const tab = await chrome.tabs.create({ url: url ? normalizeUrl(url) : 'about:blank', active: !!active });
+    const tab = await chrome.tabs.create({ url: 'about:blank', active: !!active });
     await groupTab(tab);
     currentTabId = tab.id;
-    const state = url ? await loadAfter(tab.id, () => {}) : 'complete';
+    // Take a background tab over before the site loads, so the site loads as a visible page.
+    if (!active) await attach(tab.id).catch(() => {});
+    const go = () => chrome.tabs.update(tab.id, { url: normalizeUrl(url) });
+    const state = url ? await loadAfter(tab.id, go) : 'complete';
     return { data: { ...tabInfo(await chrome.tabs.get(tab.id)), loaded: state === 'complete' } };
   },
 
@@ -563,11 +922,11 @@ export const TOOLS = {
     const capture = (ms) => cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 80 }, ms);
     let shot;
     try {
-      shot = await capture(4000);
+      shot = await capture(5000).catch(() => capture(8000));
     } catch {
-      // Chrome may not paint a background tab; bring it to the front and try again.
-      await chrome.tabs.update(tab.id, { active: true });
-      shot = await capture(10000);
+      throw new Error(
+        `Chrome did not draw tab ${tab.id}, so there is nothing to capture. If its window is minimized, restore it, or call tab_activate, then try again.`,
+      );
     }
     const { w, h, dpr } = await pageValue(tab.id, '({ w: innerWidth, h: innerHeight, dpr: devicePixelRatio })');
     const data = dpr === 1 ? shot.data : await scaleTo(shot.data, w, h);
@@ -595,30 +954,49 @@ export const TOOLS = {
   async click({ tabId, ref, x, y, button = 'left', double = false }) {
     const tab = await resolveTab(tabId);
     await attach(tab.id);
-    const p = await pointFor(tab, { ref, x, y });
-    await mouseClick(tab.id, p, { button, count: double ? 2 : 1 });
-    return { text: `${double ? 'Double-clicked' : 'Clicked'} ${ref ? `${ref} ` : ''}at (${Math.round(p.x)}, ${Math.round(p.y)})` };
+    const t = await target(tab, { ref, x, y });
+    await checkInput(tab.id, double ? 'The double-click' : 'The click', ['down'], () =>
+      humanClick(tab.id, t.point, { button, count: double ? 2 : 1, size: t.size, view: t.view }),
+    );
+    const at = `(${Math.round(t.point.x)}, ${Math.round(t.point.y)})`;
+    return { text: `${double ? 'Double-clicked' : 'Clicked'} ${ref ? `${ref} ` : ''}at ${at}` };
   },
 
   async hover({ tabId, ref, x, y }) {
     const tab = await resolveTab(tabId);
     await attach(tab.id);
-    const p = await pointFor(tab, { ref, x, y });
-    await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
-    return { text: `Hovering at (${Math.round(p.x)}, ${Math.round(p.y)})` };
+    const t = await target(tab, { ref, x, y });
+    await moveMouse(tab.id, t.point, { size: t.size, view: t.view });
+    return { text: `Hovering at (${Math.round(t.point.x)}, ${Math.round(t.point.y)})` };
   },
 
-  async type({ tabId, text, ref, clear = false, submit = false }) {
+  async type({ tabId, text, ref, clear = false, submit = false, paste = false }) {
     if (typeof text !== 'string') throw new Error('text is required.');
     const tab = await resolveTab(tabId);
     await attach(tab.id);
-    if (ref) await mouseClick(tab.id, await pointFor(tab, { ref }));
-    if (clear) {
-      await pageEval(tab.id, 'document.execCommand("selectAll")');
-      await pressKey(tab.id, 'Backspace');
+    if (ref) {
+      const t = await target(tab, { ref });
+      await checkInput(tab.id, 'The click on the field', ['down'], () =>
+        humanClick(tab.id, t.point, { size: t.size, view: t.view }),
+      );
+      if (!clear) await inject(tab, pageCaretToEnd, [String(ref)]);
+      await sleep(between(150, 50, 60, 300));
     }
-    if (text) await cdp(tab.id, 'Input.insertText', { text });
-    if (submit) await pressKey(tab.id, 'Enter');
+    if (clear || text || submit) {
+      await checkInput(tab.id, 'The typing', ['keys'], async () => {
+        if (clear) {
+          await pressKey(tab.id, `${await modKey()}+a`);
+          await sleep(between(110, 35, 50, 220));
+          await pressKey(tab.id, 'Backspace');
+          await sleep(between(150, 50, 60, 300));
+        }
+        if (text) await (paste ? cdp(tab.id, 'Input.insertText', { text }) : typeText(tab.id, text));
+        if (submit) {
+          await sleep(between(250, 80, 100, 500));
+          await pressKey(tab.id, 'Enter');
+        }
+      });
+    }
     return { text: `Typed ${text.length} character${text.length === 1 ? '' : 's'}${submit ? ' and pressed Enter' : ''}` };
   },
 
@@ -626,7 +1004,12 @@ export const TOOLS = {
     const tab = await resolveTab(tabId);
     await attach(tab.id);
     const times = Math.min(Math.max(Number(repeat) || 1, 1), 50);
-    for (let i = 0; i < times; i++) await pressKey(tab.id, key);
+    await checkInput(tab.id, 'The key press', ['keys'], async () => {
+      for (let i = 0; i < times; i++) {
+        if (i) await sleep(between(120, 40, 50, 260));
+        await pressKey(tab.id, key);
+      }
+    });
     return { text: `Pressed ${key}${times > 1 ? ` x${times}` : ''}` };
   },
 
@@ -634,30 +1017,32 @@ export const TOOLS = {
     const tab = await resolveTab(tabId);
     await attach(tab.id);
     if (ref && !direction) {
-      await pointFor(tab, { ref });
+      await locate(tab, ref);
       return { text: `Scrolled ${ref} into view` };
     }
     const dir = direction || 'down';
     const px = Math.abs(Number(amount) || 600);
     const delta = { up: [0, -px], down: [0, px], left: [-px, 0], right: [px, 0] }[dir];
     if (!delta) throw new Error('direction must be "up", "down", "left" or "right".');
-    let p;
+    let at;
     if (ref || typeof x === 'number') {
-      p = await pointFor(tab, { ref, x, y });
+      const t = await target(tab, { ref, x, y });
+      await moveMouse(tab.id, t.point, { size: t.size, view: t.view });
+      at = t.point;
     } else {
-      const v = await pageValue(tab.id, '({ w: innerWidth, h: innerHeight })');
-      p = { x: v.w / 2, y: v.h / 2 };
+      at = await pointerOnPage(tab.id);
     }
-    try {
-      await cdp(tab.id, 'Input.dispatchMouseEvent', { type: 'mouseWheel', x: p.x, y: p.y, deltaX: delta[0], deltaY: delta[1] }, 3000);
-    } catch {
-      await pageEval(tab.id, `window.scrollBy(${delta[0]}, ${delta[1]})`); // wheel events stall in unpainted tabs
+    await wheelScroll(tab.id, at, delta[0], delta[1]);
+    const read = () =>
+      pageValue(tab.id, '({ y: Math.round(scrollY), maxY: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)) })');
+    let pos = await read();
+    for (let i = 0; i < 8; i++) {
+      // let smooth scrolling come to rest
+      await sleep(100);
+      const next = await read();
+      if (next.y === pos.y) break;
+      pos = next;
     }
-    await sleep(200);
-    const pos = await pageValue(
-      tab.id,
-      '({ y: Math.round(scrollY), maxY: Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight)) })',
-    );
     return { text: `Scrolled ${dir} ${px}px. Page is at y=${pos.y} of ${pos.maxY}.` };
   },
 

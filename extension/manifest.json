@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chrome for Agents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Lets your local AI agents drive this Chrome profile (tabs, clicks, typing, screenshots) through a localhost bridge.",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA4J8HWjsjzAR+LlVfzZNPm76JRpHNv9u54pmaPTTkxZVyc9AMbshiX/cOcljTE0IZE/5h7Uok/+G17KnBDlWntbhp6PDRlEICZ/sBr+DFQ1U4PZhk22dp2m+Kd3vAOGWsx/IkMS0jfM+cKK4uJ2+EunWijibBUWYFGbTJw375SyGHphSrCPNKXJH99IawgJgK6KNqiYGYTof/4pvHryx+MwgYqHr37/lzU0mp6xKbud4YpGbyM19Laa3GXwaLv981gqSDa+N00zP2lTcLg6PGI3ApUaeBoGCqM84e0JN8xCJMSfHF/YqxcvcogRq/Jid1cEB8XO+7ENa62pcxVwIRRQIDAQAB",

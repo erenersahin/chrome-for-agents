@@ -19,14 +19,18 @@ export const TOOLS = [
   tool('tabs_list', "List every open tab in the user's Chrome profile with its id, title and URL."),
   tool(
     'tab_create',
-    'Open a new tab (placed in an "Agents" tab group) and make it the current tab. Waits for the page to load.',
+    'Open a new tab (placed in an "Agents" tab group) and make it the current tab. Waits for the page to load. Background tabs work fully: clicks, typing and screenshots all work without bringing the tab to the front, and the tab stays muted until the user looks at it.',
     {
       url: { type: 'string', description: 'URL to open. Omit for a blank tab.' },
-      active: { type: 'boolean', description: 'Bring the new tab to the front. Default false (opens in the background).' },
+      active: { type: 'boolean', description: 'Bring the new tab to the front. Default false (opens in the background, which is usually what you want).' },
     },
   ),
   tool('tab_close', 'Close a tab.', { tabId: { ...tabId, description: 'Id of the tab to close.' } }, ['tabId']),
-  tool('tab_activate', 'Bring a tab and its window to the front.', { tabId }),
+  tool(
+    'tab_activate',
+    'Bring a tab and its window to the front, e.g. to show the user something. Not needed for clicking or typing, which work in background tabs.',
+    { tabId },
+  ),
   tool(
     'navigate',
     'Go to a URL in a tab, or move through its history. Waits for the page to load (up to 30s).',
@@ -57,7 +61,7 @@ export const TOOLS = [
   }),
   tool(
     'click',
-    'Click an element by ref (preferred) or at x/y from a screenshot. Sends a real mouse click.',
+    'Click an element by ref (preferred) or at x/y from a screenshot. Moves the mouse there and clicks like a person, and fails if the page did not receive the click.',
     {
       tabId,
       ref,
@@ -70,13 +74,14 @@ export const TOOLS = [
   tool('hover', 'Move the mouse over an element by ref or x/y, e.g. to open a hover menu or tooltip.', { tabId, ref, x, y }),
   tool(
     'type',
-    'Type text into the focused element, or into the element given by ref (it is clicked first). Works with rich editors as well as plain inputs.',
+    'Type text into the focused element, or into the element given by ref (it is clicked first and the text is added at the end). Types key by key like a person, about ten characters a second. Line breaks are inserted without pressing Enter. Works with rich editors as well as plain inputs.',
     {
       tabId,
       text: { type: 'string', description: 'Text to type.' },
       ref,
       clear: { type: 'boolean', description: 'Replace what is already in the field. Default false.' },
       submit: { type: 'boolean', description: 'Press Enter afterwards. Default false.' },
+      paste: { type: 'boolean', description: 'Insert all the text at once instead of key by key. Use for long text (hundreds of characters). Default false.' },
     },
     ['text'],
   ),
@@ -92,7 +97,7 @@ export const TOOLS = [
   ),
   tool(
     'scroll',
-    'Scroll the page, or the scrollable area under ref or x/y. With only a ref, scrolls that element into view.',
+    'Scroll the page, or the scrollable area under ref or x/y, with mouse-wheel steps like a person. With only a ref, scrolls that element into view.',
     {
       tabId,
       direction: { type: 'string', enum: ['up', 'down', 'left', 'right'], description: 'Default "down".' },
@@ -104,7 +109,7 @@ export const TOOLS = [
   ),
   tool(
     'fill',
-    'Set a form field directly: text for inputs and textareas, option text or value for selects, true/false for checkboxes and radios. Faster than click + type for ordinary forms.',
+    'Set a form field directly: text for inputs and textareas, option text or value for selects, true/false for checkboxes and radios. Faster than click + type for ordinary forms, but it sets the value by script rather than real input, so prefer click + type on sites that check for bots.',
     {
       tabId,
       ref,
@@ -132,4 +137,5 @@ export const INSTRUCTIONS = [
   "These tools drive the user's real Chrome profile, including the sites they are logged in to.",
   'Typical flow: tabs_list or tab_create, then navigate, then read_page to get element refs, then click / type / fill, then read_page or screenshot to check the result.',
   'Prefer refs from read_page over x/y coordinates. Open your own tab with tab_create rather than taking over a tab the user is working in, unless asked to use it.',
+  'Your tabs work in the background; do not bring them to the front unless the user should see something.',
 ].join(' ');

@@ -1,6 +1,7 @@
 // End-to-end test: a throwaway Chromium + the extension + the bridge, driven over MCP stdio.
 // Run with: npm test   (needs a Chromium that still allows --load-extension, e.g. `npx playwright install chromium`;
-// pass its binary as the first argument or in CFA_TEST_CHROME to use a specific one). Stop any running bridge first.
+// pass its binary as the first argument or in CFA_TEST_CHROME to use a specific one).
+// The test uses its own copy of the extension on its own port, so it never reaches a real browser or bridge.
 import { spawn, execFileSync } from 'node:child_process';
 import http from 'node:http';
 import net from 'node:net';
@@ -12,7 +13,15 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
 const PAGE_PORT = 9333;
+const PORT = Number(process.env.CFA_TEST_PORT || 9323);
+const ENV = { ...process.env, CFA_PORT: String(PORT) };
 const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'cfa-test-profile-'));
+const EXT_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'cfa-test-extension-'));
+fs.cpSync(path.join(ROOT, 'extension'), EXT_DIR, { recursive: true });
+const bgFile = path.join(EXT_DIR, 'background.js');
+const bgSource = fs.readFileSync(bgFile, 'utf8');
+if (!bgSource.includes('const DEFAULT_PORT = 9223;')) throw new Error('Cannot point the test extension at the test port.');
+fs.writeFileSync(bgFile, bgSource.replace('const DEFAULT_PORT = 9223;', `const DEFAULT_PORT = ${PORT};`));
 
 function findChrome() {
   const cache = path.join(os.homedir(), 'Library/Caches/ms-playwright');
@@ -31,12 +40,11 @@ if (!CHROME) {
   process.exit(2);
 }
 
-// A bridge that is already running is connected to a real browser; this test must never drive that one.
 await new Promise((resolve) => {
-  const probe = net.connect(9223, '127.0.0.1');
+  const probe = net.connect(PORT, '127.0.0.1');
   probe.on('error', resolve);
   probe.on('connect', () => {
-    console.error('A bridge is already running on port 9223, so this test would act on your real browser. Close the agent sessions using it (or stop "serve") and run the test again.');
+    console.error(`Port ${PORT} is in use. Set CFA_TEST_PORT to a free port.`);
     process.exit(2);
   });
 });
@@ -44,11 +52,14 @@ await new Promise((resolve) => {
 const html = fs.readFileSync(path.join(HERE, 'page.html'));
 const pageServer = http.createServer((req, res) => {
   res.writeHead(200, { 'content-type': 'text/html' });
-  res.end(req.url === '/second' ? '<title>Second</title><h1>Second page</h1><a href="/">home</a>' : html);
+  if (req.url === '/second') return res.end('<title>Second</title><h1>Second page</h1><a href="/">home</a>');
+  // Reports how the page saw itself while loading: a background tab must still load as a visible page.
+  if (req.url === '/vis') return res.end('<title>Vis</title><p id="v"></p><script>v.textContent = "loaded as " + document.visibilityState</script>');
+  res.end(html);
 }).listen(PAGE_PORT, '127.0.0.1');
 
 // --- MCP client over stdio
-const mcp = spawn('node', [path.join(ROOT, 'server/index.js')], { stdio: ['pipe', 'pipe', 'pipe'] });
+const mcp = spawn('node', [path.join(ROOT, 'server/index.js')], { stdio: ['pipe', 'pipe', 'pipe'], env: ENV });
 let buf = '';
 const waiting = new Map();
 let nextId = 1;
@@ -113,19 +124,19 @@ try {
 
   // Security: a web page (wrong Origin) must not be able to pose as the extension, and HTTP needs the token.
   const badWs = await new Promise((resolve) => {
-    const ws = new WebSocket('ws://127.0.0.1:9223/extension', { headers: { origin: 'https://evil.example' } });
+    const ws = new WebSocket(`ws://127.0.0.1:${PORT}/extension`, { headers: { origin: 'https://evil.example' } });
     ws.onopen = () => resolve('opened');
     ws.onerror = () => resolve('rejected');
   });
   check('WebSocket from a non-extension origin rejected', badWs === 'rejected', badWs);
-  const noTok = await fetch('http://127.0.0.1:9223/call', { method: 'POST', body: '{"tool":"tabs_list"}' });
+  const noTok = await fetch(`http://127.0.0.1:${PORT}/call`, { method: 'POST', body: '{"tool":"tabs_list"}' });
   check('HTTP without token -> 401', noTok.status === 401, noTok.status);
-  const webReq = await fetch('http://127.0.0.1:9223/status', { headers: { origin: 'https://evil.example' } });
+  const webReq = await fetch(`http://127.0.0.1:${PORT}/status`, { headers: { origin: 'https://evil.example' } });
   check('HTTP with a web Origin -> 403', webReq.status === 403, webReq.status);
 
   chrome = spawn(CHROME, [
-    '--headless=new', `--user-data-dir=${PROFILE}`, `--load-extension=${ROOT}/extension`,
-    `--disable-extensions-except=${ROOT}/extension`, '--no-first-run', '--no-default-browser-check',
+    '--headless=new', `--user-data-dir=${PROFILE}`, `--load-extension=${EXT_DIR}`,
+    `--disable-extensions-except=${EXT_DIR}`, '--no-first-run', '--no-default-browser-check',
     '--force-device-scale-factor=2', '--remote-debugging-port=9334', '--window-size=1200,800', 'about:blank',
   ], { stdio: 'ignore' });
 
@@ -137,9 +148,22 @@ try {
   }
   check('extension connects on its own; tabs_list', !tabs.isError && /"tabs"/.test(tabs.text), tabs.text);
 
+  // The user's tab stays in front for the whole test; the agent works in a background tab, which
+  // Chrome treats as hidden. Without focus emulation, clicks and typing there are silently dropped.
+  const user = await call('tab_create', { url: `http://127.0.0.1:${PAGE_PORT}/second`, active: true });
+  const userTabId = JSON.parse(user.text).id;
   const created = await call('tab_create', { url: `http://127.0.0.1:${PAGE_PORT}/` });
   check('tab_create + load', /"loaded": true/.test(created.text) && /CFA Test Page/.test(created.text), created.text);
   const tabId = JSON.parse(created.text).id;
+  const tabState = async () => {
+    const all = JSON.parse((await call('tabs_list')).text).tabs;
+    return { agent: all.find((t) => t.id === tabId), user: all.find((t) => t.id === userTabId) };
+  };
+  const st0 = await tabState();
+  check('agent tab opened in the background, muted; user tab in front',
+    !st0.agent.active && st0.agent.muted && st0.user.active && !st0.user.muted, JSON.stringify(st0));
+  const vis = await call('evaluate', { code: '[document.visibilityState, document.hasFocus()].join()' });
+  check('background agent tab behaves as visible and focused', vis.text === 'visible,true', vis.text);
 
   const page = await call('read_page');
   console.log('\n' + page.text + '\n');
@@ -159,6 +183,23 @@ try {
   const all = await call('read_page', { filter: 'all' });
   check('read_page filter=all includes text', /text "nothing yet"/.test(all.text) && /text "bottom"/.test(all.text));
 
+  // Record what the page sees, to check the input looks like a person's.
+  await call('evaluate', { code: `window.rec = []; for (const t of ['mousemove', 'mousedown', 'mouseup', 'keydown', 'keyup', 'wheel']) addEventListener(t, (e) => rec.push([t, performance.now(), e.isTrusted]), true); 0` });
+  const recorded = async () => JSON.parse((await call('evaluate', { code: 'JSON.stringify(rec.splice(0))' })).text);
+  const hc = await call('click', { ref: refs.name });
+  const ev1 = await recorded();
+  const downAt = ev1.findIndex((e) => e[0] === 'mousedown');
+  const hold = downAt >= 0 ? ev1.find((e) => e[0] === 'mouseup')?.[1] - ev1[downAt][1] : NaN;
+  check('click: mouse travels there first, button held like a person, all trusted',
+    !hc.isError && downAt >= 5 && hold >= 30 && ev1.every((e) => e[2]), `${downAt} moves before press, held ${Math.round(hold)}ms, ${hc.text}`);
+  await call('type', { text: 'Hi there' });
+  const ev2 = await recorded();
+  const downs = ev2.filter((e) => e[0] === 'keydown');
+  const gaps = downs.slice(1).map((e, i) => e[1] - downs[i][1]);
+  const typedValue = (await call('evaluate', { code: 'document.getElementById("name").value' })).text;
+  check('type: one trusted key press per character (plus Shift), with uneven human gaps',
+    typedValue === 'Hi there' && downs.length === 9 && downs.every((e) => e[2]) && Math.min(...gaps) >= 10 && new Set(gaps.map(Math.round)).size > 3,
+    `${typedValue} | ${downs.length} keydowns, gaps ${gaps.map(Math.round).join(',')}`);
   check('fill input', !(await call('fill', { ref: refs.name, value: 'Ada' })).isError);
   const typed = await call('type', { ref: refs.notes, text: 'new notes', clear: true });
   check('type with clear', !typed.isError, typed.text);
@@ -186,6 +227,9 @@ try {
   await call('press_key', { key: 'b' });
   const v3 = await call('evaluate', { code: 'document.getElementById("name").value' });
   check('press_key types characters', v3.text === 'xAb', JSON.stringify(v3.text));
+  await call('type', { text: '-pasted', paste: true });
+  const v4 = await call('evaluate', { code: 'document.getElementById("name").value' });
+  check('type with paste inserts the text at once', v4.text === 'xAb-pasted', JSON.stringify(v4.text));
 
   const shot = await call('screenshot');
   const size = shot.image ? jpegSize(shot.image.data) : null;
@@ -200,8 +244,11 @@ try {
   check('click by x/y + double-click by ref', hits.text === '3', hits.text);
   check('hover', !(await call('hover', { ref: refs.card })).isError);
 
+  await recorded();
   const sc = await call('scroll', { direction: 'down', amount: 500 });
   check('scroll down', /y=5\d\d of/.test(sc.text) || /y=[1-9]\d* of/.test(sc.text), sc.text);
+  const wheels = (await recorded()).filter((e) => e[0] === 'wheel');
+  check('scroll: many small trusted wheel steps, not one jump', wheels.length >= 4 && wheels.every((e) => e[2]), `${wheels.length} wheel events`);
   const sv = await call('scroll', { ref: refs.go });
   check('scroll ref into view', /into view/.test(sv.text), sv.text);
 
@@ -225,13 +272,25 @@ try {
   check('navigate back', /CFA Test Page/.test(back.text) && /"loaded": true/.test(back.text), back.text);
   const nav = await call('navigate', { url: `127.0.0.1:${PAGE_PORT}/second` });
   check('navigate to URL', /"title": "Second"/.test(nav.text) && /"loaded": true/.test(nav.text), nav.text);
-  const hash = await call('navigate', { url: `http://127.0.0.1:${PAGE_PORT}/second#x` });
+  // A different site means a new renderer process; the tab must still load as a visible page.
+  await call('navigate', { url: `http://localhost:${PAGE_PORT}/vis` });
+  const loadedAs = await call('get_page_text');
+  check('background tab loads a new site as a visible page', /loaded as visible/.test(loadedAs.text), loadedAs.text);
+  const fresh = await call('tab_create', { url: `http://localhost:${PAGE_PORT}/vis` });
+  const freshText = await call('get_page_text', { tabId: JSON.parse(fresh.text).id });
+  check('new background tab loads its page as visible', /loaded as visible/.test(freshText.text), freshText.text);
+  await call('tab_close', { tabId: JSON.parse(fresh.text).id });
+  await call('navigate', { tabId, url: `http://127.0.0.1:${PAGE_PORT}/second` });
+  const hash = await call('navigate', { tabId, url: `http://127.0.0.1:${PAGE_PORT}/second#x` });
   check('same-page navigation does not hang', /"loaded": true/.test(hash.text), hash.text);
+  const st1 = await tabState();
+  check('after all that input the user tab is still in front, agent tab still in the background',
+    st1.user.active && !st1.agent.active, JSON.stringify(st1));
 
   // A second process relays through the hub (the multi-agent path) via the CLI.
-  const cli = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'call', 'evaluate', `{"tabId":${tabId},"code":"document.title"}`]).toString().trim();
+  const cli = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'call', 'evaluate', `{"tabId":${tabId},"code":"document.title"}`], { env: ENV }).toString().trim();
   check('second process relays through the hub (CLI call)', cli === 'Second', cli);
-  const status = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'status']).toString();
+  const status = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'status'], { env: ENV }).toString();
   check('status command', /Extension: connected/.test(status), status);
 
   const restricted = await call('tab_create', { url: 'chrome://version' });
@@ -255,7 +314,7 @@ try {
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   await wait(1500);
   const onText = await popupEval('document.getElementById("status").textContent');
-  check('popup shows connected', /Connected to the bridge on port 9223/.test(onText), onText);
+  check('popup shows connected', onText === `Connected to the bridge on port ${PORT}`, onText);
   await call('screenshot', { tabId }); // make sure a debugger session exists to be torn down
   await popupEval('document.getElementById("enabled").click()');
   await wait(1500);
@@ -279,17 +338,23 @@ try {
   await new Promise((r) => mcp.on('exit', r));
   const t1 = Date.now();
   let took;
-  try { took = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'call', 'tabs_list'], { stdio: ['ignore', 'pipe', 'pipe'] }).toString(); }
+  try { took = execFileSync('node', [path.join(ROOT, 'server/index.js'), 'call', 'tabs_list'], { stdio: ['ignore', 'pipe', 'pipe'], env: ENV }).toString(); }
   catch (e) { took = `ERR ${e.stderr}`; }
   check('bridge owner exits -> next caller takes over, extension reconnects', /"tabs"/.test(took), `${Date.now() - t1}ms ${took}`);
 } catch (e) {
   failures++;
   console.log('TEST CRASHED:', e);
 } finally {
-  chrome?.kill();
   mcp.kill();
   pageServer.close();
-  fs.rmSync(PROFILE, { recursive: true, force: true });
+  if (chrome && chrome.exitCode === null) {
+    const exited = new Promise((r) => chrome.once('exit', r));
+    chrome.kill();
+    await Promise.race([exited, new Promise((r) => setTimeout(r, 5000))]);
+  }
+  // Chrome can still be flushing its profile for a moment after it exits.
+  fs.rmSync(PROFILE, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  fs.rmSync(EXT_DIR, { recursive: true, force: true });
   console.log(`\nbridge log:\n${stderr.trim()}`);
   console.log(`\n${failures ? `${failures} FAILED` : 'ALL PASSED'}`);
   process.exit(failures ? 1 : 0);
